@@ -4,8 +4,8 @@
 2. Download the `apks` artifact. Most phones need `OneSSH-Pro-arm64-v8a.apk`.
 
 ## Notes
-- App code lives in `app/src/main/java` and is compiled into the APK by the workflow.
-- `part1-app.zip` contains Android resources; the other archives contain native tunnel libraries.
-- The package ID and cloud profile format are unchanged, so existing and newly exported cloud configs remain compatible across builds.
-- The client applies no configured bandwidth cap; real throughput depends on the device, network, provider, and tunnel server.
+- `part1-app.zip` contains the existing prebuilt `classes.dex` and Android resources; the other archives contain native tunnel libraries.
+- The Java files under `app/src/main/java` are decompiled output, not the original buildable source. The workflow preserves the prebuilt DEX to avoid replacing working VPN code with an unsafe reconstruction. Changes in those Java files are therefore not included in the APK.
+- The package ID and cloud profile format are unchanged, so existing cloud configs remain compatible with the repackaged APK.
 - The app verifies its signing certificate, so builds require its original `KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, and `KEY_ALIAS` secrets.
+- Applying runtime/UI changes safely requires the original Android Studio project and source files.
