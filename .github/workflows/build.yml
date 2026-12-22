@@ -1,0 +1,110 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Join parts
+        run: |
+          set -euo pipefail
+          mkdir -p work/classes work/dex
+          for f in part1-app part2-lib-arm64 part3-lib-armv7 part4-lib-x86_64; do
+            test -f "$f.zip" || { echo "Missing $f.zip"; exit 1; }
+            unzip -qo "$f.zip" -d work
+          done
+
+      - name: Compile app sources
+        run: |
+          set -euo pipefail
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          JAR="$ANDROID_HOME/platforms/android-34/android.jar"
+          [ -f "$JAR" ] || "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34"
+          find app/src/main/java -name '*.java' \
+            ! -name 'PageantConnector.java' \
+            ! -name 'Log4j2Logger.java' \
+            -print > work/sources.txt
+          javac -source 8 -target 8 -bootclasspath "$JAR" \
+            -d work/classes @work/sources.txt
+          jar cf work/classes.jar -C work/classes .
+          "$BT/d8" --min-api 23 --lib "$JAR" --output work/dex work/classes.jar
+
+      - name: Build and sign
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          JAR="$ANDROID_HOME/platforms/android-34/android.jar"
+          [ -f "$JAR" ] || "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34"
+          R=work/resources
+          mkdir -p out
+          cp work/dex/classes.dex "$R/classes.dex"
+
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ]; then
+            echo "::error::The original signing keystore secrets are required; this app rejects temporary signing keys."
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | base64 -d > key.jks
+          PASS="$KEYSTORE_PASSWORD"; ALIAS="$KEY_ALIAS"
+          export PASS
+
+          "$BT/aapt2" compile --dir "$R/res" -o res.zip
+          "$BT/aapt2" link -o base.apk -I "$JAR" --manifest "$R/AndroidManifest.xml" res.zip
+          EXPECTED_CERT_SHA256="$(python3 - <<'PY'
+          import re
+          from pathlib import Path
+          source = Path("app/src/main/java/o/AbstractC0045x.java").read_text()
+          arrays = []
+          for name in ("a", "b"):
+              match = re.search(r"byte\[\]\s+" + name + r"\s*=\s*\{([^}]+)\}", source)
+              if match is None:
+                  raise SystemExit(f"Could not read integrity certificate bytes: {name}")
+              arrays.append([int(value.strip()) for value in match.group(1).split(",")])
+          if len(arrays[0]) != 32 or len(arrays[1]) != 32:
+              raise SystemExit("Unexpected integrity certificate length")
+          print(bytes((left ^ right) & 255 for left, right in zip(*arrays)).hex())
+          PY
+          )"
+
+          for ABI in arm64-v8a armeabi-v7a x86_64 universal; do
+            rm -rf stage && mkdir -p stage/lib
+            cp "$R/classes.dex" stage/
+            if [ "$ABI" = universal ]; then
+              cp -r "$R"/lib/* stage/lib/
+            else
+              cp -r "$R/lib/$ABI" stage/lib/
+            fi
+            cp base.apk unsigned.apk
+            (cd stage && zip -qr ../unsigned.apk .)
+            "$BT/zipalign" -f 4 unsigned.apk aligned.apk
+            "$BT/apksigner" sign --ks key.jks --ks-key-alias "$ALIAS" \
+              --ks-pass env:PASS --key-pass env:PASS \
+              --out "out/OneSSH-Pro-$ABI.apk" aligned.apk
+            "$BT/apksigner" verify "out/OneSSH-Pro-$ABI.apk"
+            ACTUAL_CERT_SHA256="$("$BT/apksigner" verify --print-certs "out/OneSSH-Pro-$ABI.apk" \
+              | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | tr -d '[:space:]')"
+            if [ "$ACTUAL_CERT_SHA256" != "$EXPECTED_CERT_SHA256" ]; then
+              echo "::error::The signing certificate does not match the app integrity pin."
+              exit 1
+            fi
+          done
+          rm -f key.jks
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apks
+          path: out/OneSSH-Pro-*.apk
